@@ -1,27 +1,25 @@
 package com.example.classification_0623.ppg
 
 import android.content.Context
-//import android.util.Log
 import android.os.Environment
-//import java.io.BufferedWriter
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-//import java.io.FileWriter
-//import java.io.IOException
-//import java.security.KeyException
 /**
  * PPG 3채널만 CSV로 기록. 형식: "timestamp,value"\n
+ * 세션 동안 파일 핸들을 열어두고 재사용 (샘플마다 open/close하지 않음 - I/O 부하 방지)
  */
 class FileStreamer(private val ctx: Context) {
     private var sessionDir: File? = null
-    private var greenFile: File? = null
-    private var irFile: File? = null
-    private var redFile: File? = null
+    private var greenWriter: BufferedWriter? = null
+    private var irWriter: BufferedWriter? = null
+    private var redWriter: BufferedWriter? = null
 
     private val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
 
@@ -42,31 +40,36 @@ class FileStreamer(private val ctx: Context) {
             }
         }
 
-        greenFile = File(dir, "ppg_green.csv").apply { writeHeader(this) }
-        irFile = File(dir, "ppg_ir.csv").apply { writeHeader(this) }
-        redFile = File(dir, "ppg_red.csv").apply { writeHeader(this) }
-    }
-    private fun writeHeader(f: File) {
-        FileOutputStream(f, false).use { fos ->
-            fos.write("timestamp,value\n".toByteArray(Charset.forName("UTF-8")))
-        }
+        greenWriter = openWriter(File(dir, "ppg_green.csv"))
+        irWriter = openWriter(File(dir, "ppg_ir.csv"))
+        redWriter = openWriter(File(dir, "ppg_red.csv"))
     }
 
-    fun appendGreen(tsMillis: Long, value: Float) = appendLine(greenFile, tsMillis, value)
-    fun appendIr(tsMillis: Long, value: Float) = appendLine(irFile, tsMillis, value)
-    fun appendRed(tsMillis: Long, value: Float) = appendLine(redFile, tsMillis, value)
-
-    private fun appendLine(file: File?, tsMillis: Long, value: Float) {
-        if (file == null) return
-        val tsStr= sdf.format(Date(tsMillis))
-        val line = "$tsStr,$value\n"
-        FileOutputStream(file, true).use { it.write(line.toByteArray(Charset.forName("UTF-8"))) }
+    private fun openWriter(f: File): BufferedWriter {
+        val writer = BufferedWriter(OutputStreamWriter(FileOutputStream(f, false), Charset.forName("UTF-8")))
+        writer.write("timestamp,value\n")
+        writer.flush()
+        return writer
     }
+
+    fun appendGreen(tsMillis: Long, value: Float) = appendLine(greenWriter, tsMillis, value)
+    fun appendIr(tsMillis: Long, value: Float) = appendLine(irWriter, tsMillis, value)
+    fun appendRed(tsMillis: Long, value: Float) = appendLine(redWriter, tsMillis, value)
+
+    private fun appendLine(writer: BufferedWriter?, tsMillis: Long, value: Float) {
+        if (writer == null) return
+        val tsStr = sdf.format(Date(tsMillis))
+        writer.write("$tsStr,$value\n")
+        writer.flush()
+    }
+
     fun endSession() {
-        // 파일 핸들 별도 유지 안 하므로 별도 close 불필요
+        runCatching { greenWriter?.close() }
+        runCatching { irWriter?.close() }
+        runCatching { redWriter?.close() }
         sessionDir = null
-        greenFile = null
-        irFile = null
-        redFile = null
+        greenWriter = null
+        irWriter = null
+        redWriter = null
     }
 }
