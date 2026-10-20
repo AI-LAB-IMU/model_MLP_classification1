@@ -44,8 +44,8 @@ class PPGService : Service() {
         private const val CH_ID = "ppp_upload_channel"
         private const val NOTI_ID = 1001
         private const val WINDOW_MS = 12_000L
-        private const val ENDPOINT = "http://210.125.91.90:8000/api/ingest/"
-        private const val ENDPOINT_APNEA = "http://210.125.91.90:8000/apnea/api/ingest/"
+        private const val ENDPOINT = "http://3.39.254.130/api/ingest/"
+        private const val ENDPOINT_APNEA = "http://3.39.254.130/apnea/api/ingest/"
 
         const val ACTION_PPG_UPDATE = "PPG_UPDATE"
         const val EXTRA_ELAPSED_SECS = "elapsed_seconds"

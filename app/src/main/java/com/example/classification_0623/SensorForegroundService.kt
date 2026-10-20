@@ -86,7 +86,7 @@ class SensorForegroundService : Service(), SensorEventListener {
     private lateinit var decimator: FirDecimator3D
 
     // ===================== 서버 연동 설정 =====================
-    private val BASE_URL        = "http://210.125.91.90:8000"
+    private val BASE_URL        = "http://3.39.254.130"
     private val IMU_RAW_PATH    = "/api/v1/events/imu-raw"
     private val GEO_ALERT_PATH  = "/api/v1/events/geo-alert"
     private val GEO_INTERVAL_MS = 5 * 60 * 1000L
