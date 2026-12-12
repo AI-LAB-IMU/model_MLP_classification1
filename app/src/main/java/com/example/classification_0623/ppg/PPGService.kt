@@ -26,6 +26,7 @@ import java.util.Locale
 import java.time.Instant
 import com.samsung.android.service.health.tracking.*
 import com.samsung.android.service.health.tracking.data.*
+import com.example.classification_0623.BatteryUtils
 
 /**
  * 포그라운드 서비스: PPG(GREEN/IR/RED)만 수집/CSV 기록 + 12초 주기 서버 업로드
@@ -44,8 +45,8 @@ class PPGService : Service() {
         private const val CH_ID = "ppp_upload_channel"
         private const val NOTI_ID = 1001
         private const val WINDOW_MS = 12_000L
-        private const val ENDPOINT = "http://3.39.254.130/api/ingest/"
-        private const val ENDPOINT_APNEA = "http://3.39.254.130/apnea/api/ingest/"
+        private const val ENDPOINT = "http://210.125.96.132:8000/api/ingest/"
+        private const val ENDPOINT_APNEA = "http://210.125.96.132:8000/apnea/api/ingest/"
 
         const val ACTION_PPG_UPDATE = "PPG_UPDATE"
         const val EXTRA_ELAPSED_SECS = "elapsed_seconds"
@@ -210,15 +211,22 @@ class PPGService : Service() {
                     continue
                 }
 
+
                 val isoTs = Instant.ofEpochMilli(snap.windowStartMs).toString()
+
+                val batteryLevel = BatteryUtils.getBatteryLevel(
+                    this@PPGService
+                )
 
                 val payload = HttpUploader.Payload(
                     device_id = deviceId,
                     timestamp = isoTs,
                     ppg_green = g,
                     ppg_ir = i,
-                    ppg_red = r
+                    ppg_red = r,
+                    battery_level = batteryLevel
                 )
+
 
                 chunkCount += 1
                 sendUiUpdate()
@@ -240,9 +248,9 @@ class PPGService : Service() {
 
                     Log.i(
                         TAG,
-                        "[PPG_UPLOAD_DONE] chunk=$chunkCount " +
-                                "httpElapsed=${afterUploadMs - beforeUploadMs}ms " +
-                                "delayEnd=${afterUploadMs - windowEnd}ms"
+                        "업로드 성공: $isoTs " +
+                                "(g=${g.size}, i=${i.size}, r=${r.size}) " +
+                                "· chunk=${chunkCount} · battery=$batteryLevel%"
                     )
 
                 } catch (e: Exception) {

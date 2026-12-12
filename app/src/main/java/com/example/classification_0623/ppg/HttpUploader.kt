@@ -10,10 +10,12 @@ import android.util.Log
 import java.time.Instant
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
+import com.google.gson.GsonBuilder
 
 class HttpUploader (private val endpointUrl: String) {
-    private val gson = Gson()
-
+    private val gson = GsonBuilder()
+        .serializeNulls()
+        .create()
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -25,7 +27,8 @@ class HttpUploader (private val endpointUrl: String) {
         val timestamp: String, // 배치 시작(또는 중심) 시각 ISO-8601
         val ppg_green: List<Float>,
         val ppg_ir: List<Float>,
-        val ppg_red: List<Float>
+        val ppg_red: List<Float>,
+        val battery_level: Int? = null
     )
 
     suspend fun upload(payload: Payload) = withContext(Dispatchers.IO) {
