@@ -77,7 +77,7 @@ class BatteryCsvLogger(
 
             csvFile = File(
                 batteryDirectory,
-                "battery_${startTime}.csv"
+                "battery_local_only_${startTime}.csv"
             )
 
             // CSV 헤더 생성 및 즉시 저장
