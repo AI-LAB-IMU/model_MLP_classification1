@@ -115,9 +115,9 @@ class PPGService : Service() {
         elapsedSeconds = 0
 
         startPpgTracking()
-        startUploader()
+        // startUploader()
         startUiTicker()
-        updateNotification("측정 및 업로드 시작")
+        updateNotification("측정시작")
         return START_STICKY
     }
 
