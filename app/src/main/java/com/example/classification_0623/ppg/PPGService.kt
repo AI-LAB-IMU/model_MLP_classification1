@@ -115,7 +115,6 @@ class PPGService : Service() {
         elapsedSeconds = 0
 
         startPpgTracking()
-        // startUploader()
         startUiTicker()
         updateNotification("측정시작")
         return START_STICKY
@@ -242,13 +241,13 @@ class PPGService : Service() {
                                 "windowStart=${Instant.ofEpochMilli(windowStart)}"
                     )
 
-                    uploaderApnea.upload(payload)
+                    // uploaderApnea.upload(payload)
 
                     val afterUploadMs = System.currentTimeMillis()
-
+                    
                     Log.i(
                         TAG,
-                        "업로드 성공: $isoTs " +
+                        "[PPG_LOCAL_ONLY] $isoTs " +
                                 "(g=${g.size}, i=${i.size}, r=${r.size}) " +
                                 "· chunk=${chunkCount} · battery=$batteryLevel%"
                     )
