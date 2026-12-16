@@ -116,6 +116,7 @@ class PPGService : Service() {
 
         startPpgTracking()
         startUiTicker()
+        startUploader()
         updateNotification("측정시작")
         return START_STICKY
     }
