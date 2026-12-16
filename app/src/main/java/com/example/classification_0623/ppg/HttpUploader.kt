@@ -31,6 +31,9 @@ class HttpUploader (private val endpointUrl: String) {
         val battery_level: Int? = null
     )
 
+    fun cancelPendingUploads() {
+        client.dispatcher.cancelAll()
+    }
     suspend fun upload(payload: Payload) = withContext(Dispatchers.IO) {
         val json = gson.toJson(payload)
         val body = json.toRequestBody("application/json; charset=utf-8".toMediaType())

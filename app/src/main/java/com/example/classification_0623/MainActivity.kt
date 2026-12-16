@@ -49,16 +49,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     // PPG 진행상황 리시버
+
     private val ppgUpdateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
+
+        override fun onReceive(
+            context: Context?,
+            intent: Intent?
+        ) {
+
             if (intent?.action != ACTION_PPG_UPDATE) return
-            val chunk = intent.getIntExtra(EXTRA_CHUNK_COUNT, 0)
-            val time  = intent.getIntExtra(EXTRA_ELAPSED_SECS, 0)
-            Log.d("MainActivity", "📥 PPG_UPDATE - chunk: $chunk, time: $time")
-            ppgLine = "PPG chunk: $chunk | ${time}s"
+
+            val chunk = intent.getIntExtra(
+                EXTRA_CHUNK_COUNT, 0
+            )
+
+            val active = intent.getBooleanExtra(
+                "ppg_active", false
+            )
+
+            val remaining = intent.getLongExtra(
+                "remaining_seconds", 0L
+            )
+
+            ppgLine = if (active) {
+                "PPG 측정중 | ${remaining}s 남음\nchunk: $chunk"
+            } else {
+                "PPG 대기중"
+            }
+
             renderStatus()
         }
     }
+
 
     // 알림 권한 (Android 13+)
     private val notifPermissionLauncher = registerForActivityResult(
@@ -97,22 +119,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasRequiredPermissions(): Boolean = hasLocationPermission() && hasBodySensorsPermission()
 
-    private fun startForegroundSvcs() {
-        // 1) IMU (raw x,y,z → 서버 전송)
-        val imuIntent = Intent(this, SensorForegroundService::class.java)
-        ContextCompat.startForegroundService(this, imuIntent)
 
-        // 2) PPG
+    private fun startForegroundSvcs() {
+
+        PpgTriggerManager.startMonitoring()
+
+        // PPG 서비스 대기 상태로 실행
         val ppgIntent = Intent(this, PPGService::class.java).apply {
             putExtra("subject_number", "0")
             putExtra("subject_name", "unknown")
         }
+
         ContextCompat.startForegroundService(this, ppgIntent)
 
-        Log.d("MainActivity", "ForegroundService 시작: IMU(raw) + PPG")
-        mainLine = "측정중"
+        // IMU + GPS 상시 실행
+        val imuIntent = Intent(
+            this,
+            SensorForegroundService::class.java
+        )
+
+        ContextCompat.startForegroundService(this, imuIntent)
+
+        Log.d(
+            "MainActivity",
+            "IMU 시작 / PPG 위험 감지 대기"
+        )
+
+        mainLine = "IMU 측정중"
+
+        ppgLine = if (PpgTriggerManager.isPpgActive()) {
+            "PPG 측정중"
+        } else {
+            "PPG 대기중"
+        }
+
         renderStatus()
     }
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -167,15 +210,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Stop 버튼
-        findViewById<Button>(R.id.stopButton).setOnClickListener {
-            stopService(Intent(this, SensorForegroundService::class.java))
-            stopService(Intent(this, PPGService::class.java))
 
-            Log.d("MainActivity", "ForegroundService 중지: IMU + PPG")
+        findViewById<Button>(R.id.stopButton).setOnClickListener {
+
+            PpgTriggerManager.stopMonitoring()
+
+            stopService(
+                Intent(this, SensorForegroundService::class.java)
+            )
+
+            stopService(
+                Intent(this, PPGService::class.java)
+            )
+
+            Log.d("MainActivity", "IMU + PPG 측정 종료")
+
             mainLine = "측정대기"
-            ppgLine  = ""
+            ppgLine = ""
+
             renderStatus()
         }
+
     }
 
     override fun onDestroy() {

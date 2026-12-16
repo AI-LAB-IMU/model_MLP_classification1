@@ -39,6 +39,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.Executors
+
 
 class SensorForegroundService : Service(), SensorEventListener {
 
@@ -46,6 +48,17 @@ class SensorForegroundService : Service(), SensorEventListener {
 
     private lateinit var sensorManager: SensorManager
     private var accelerometer: Sensor? = null
+
+    private var imuCalculator: ImuCalculator? = null
+
+    private val imuExecutor =
+        Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var imuInferenceRunning = false
+
+    @Volatile
+    private var latestImuLevel: Int? = null
 
     // ===================== IMU 윈도우/슬라이드 설정 =====================
     // 센서 요청 주기: 50Hz
@@ -151,6 +164,98 @@ class SensorForegroundService : Service(), SensorEventListener {
         }
     }
 
+
+
+
+    private fun calculateLocalImuLevel(
+        samples: List<FloatArray>,
+        startTimestamp: String,
+        endTimestamp: String,
+        currentWindow: Int
+    ) {
+
+        Log.i(
+            "IMU_DEBUG",
+            "[INFERENCE_CALL] window=$currentWindow " +
+                    "samples=${samples.size} " +
+                    "running=$imuInferenceRunning " +
+                    "modelLoaded=${imuCalculator != null}"
+        )
+
+        if (!imuInferenceRunning) {
+            Log.e("IMU_DEBUG", "[SKIP] Inference disabled")
+            return
+        }
+
+        val calculator = imuCalculator
+
+        if (calculator == null) {
+            Log.e("IMU_DEBUG", "[SKIP] Calculator is null")
+            return
+        }
+
+        val snapshot = samples.map { it.copyOf() }
+
+        imuExecutor.execute {
+
+            if (!imuInferenceRunning) return@execute
+
+            try {
+
+                val result = calculator.calculate(snapshot)
+
+                if (!imuInferenceRunning) return@execute
+
+                latestImuLevel = result.level
+
+                Log.i(
+                    "IMU_DEBUG",
+                    "[LOCAL_IMU_LEVEL] " +
+                            "window=$currentWindow " +
+                            "level=${result.level} " +
+                            "features=${result.features.contentToString()} " +
+                            "probs=${result.probs.contentToString()}"
+                )
+
+                // PPG 작동 여부 판단
+                PpgTriggerManager.onImuLevel(result.level)
+
+                // Level 4~5일 때만 IMU 서버 전송
+                if (result.level in 4..5) {
+
+                    Log.i(
+                        "IMU_DEBUG",
+                        "[IMU_UPLOAD_START] " +
+                                "window=$currentWindow level=${result.level}"
+                    )
+
+                    sendWindowToServer(
+                        snapshot,
+                        startTimestamp,
+                        endTimestamp,
+                        currentWindow
+                    )
+
+                } else {
+
+                    Log.i(
+                        "IMU_DEBUG",
+                        "[IMU_UPLOAD_SKIP] " +
+                                "window=$currentWindow level=${result.level}"
+                    )
+                }
+
+            } catch (e: Exception) {
+
+                Log.e(
+                    "IMU_DEBUG",
+                    "[INFERENCE_FAILED]",
+                    e
+                )
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotification()
@@ -170,6 +275,25 @@ class SensorForegroundService : Service(), SensorEventListener {
             deviceIdProvider  = { deviceId },
             timestampProvider = { isoUtcNow() }
         )
+        try {
+            Log.i("IMU_DEBUG", "[MODEL_INIT_START]")
+
+            Log.i(
+                "IMU_DEBUG",
+                "Assets: ${assets.list("")?.contentToString()}"
+            )
+
+            imuCalculator = ImuCalculator(this)
+            imuInferenceRunning = true
+
+            Log.i("IMU_DEBUG", "[MODEL_INIT_SUCCESS]")
+
+        } catch (e: Exception) {
+
+            imuInferenceRunning = false
+
+            Log.e("IMU_DEBUG", "[MODEL_INIT_FAILED]", e)
+        }
 
         // ===================== IMU 센서 등록 =====================
         // 50Hz로 센서 데이터를 요청한다.
@@ -240,6 +364,19 @@ class SensorForegroundService : Service(), SensorEventListener {
 
         stopForeground(true)
 
+        imuInferenceRunning = false
+
+        PpgTriggerManager.stopMonitoring()
+
+        val calculator = imuCalculator
+        imuCalculator = null
+
+        imuExecutor.execute {
+            calculator?.close()
+        }
+
+        imuExecutor.shutdown()
+
         Log.d(TAG, "Service destroyed")
     }
 
@@ -275,7 +412,12 @@ class SensorForegroundService : Service(), SensorEventListener {
             val startTs = timestampBuffer.first()               // 윈도우 첫 샘플 시각
             val endTs   = timestampBuffer[windowSize - 1]       // 윈도우 마지막 샘플 시각
 
-            sendWindowToServer(windowSamples, startTs, endTs)
+            calculateLocalImuLevel(
+                windowSamples,
+                startTs,
+                endTs,
+                windowCounter
+            )
 
             // 150샘플만 제거
             // 150 samples @ 25Hz = 6초
@@ -285,8 +427,7 @@ class SensorForegroundService : Service(), SensorEventListener {
 
             Log.d(
                 TAG,
-                "window=$windowCounter sent | samples=${windowSamples.size} @ 25Hz | window=12s | overlap=50% | slide=6s"
-            )
+                "window=$windowCounter created | samples=${windowSamples.size} @ 25Hz | window=12s | overlap=50% | slide=6s"            )
         }
     }
 
@@ -296,7 +437,8 @@ class SensorForegroundService : Service(), SensorEventListener {
     private fun sendWindowToServer(
         samples: List<FloatArray>,
         startTimestamp: String,
-        endTimestamp: String
+        endTimestamp: String,
+        currentWindow: Int
     ) {
         val url = BASE_URL + IMU_RAW_PATH
 
@@ -313,7 +455,7 @@ class SensorForegroundService : Service(), SensorEventListener {
 
         val body = JSONObject().apply {
             put("device_id",       deviceId)
-            put("window_index",    windowCounter)
+            put("window_index", currentWindow)
             put("start_timestamp", startTimestamp)
             put("end_timestamp",   endTimestamp)
 
@@ -327,8 +469,7 @@ class SensorForegroundService : Service(), SensorEventListener {
 
         Log.i(
             TAG,
-            "IMU POST -> $url | window=$windowCounter | ${samples.size} samples | 25Hz | 12s | 50% overlap"
-        )
+            "IMU POST -> $url | window=$currentWindow | ${samples.size} samples | 25Hz | 12s | 50% overlap"        )
         Log.d(TAG, "IMU POST body preview -> ${body.take(500)}")
 
         val req = Request.Builder()
@@ -346,8 +487,7 @@ class SensorForegroundService : Service(), SensorEventListener {
                     val respBody = res.body?.string()
                     Log.d(
                         TAG,
-                        "IMU POST response code=${res.code} window=$windowCounter body=$respBody"
-                    )
+                        "IMU POST response code=${res.code} window=$currentWindow body=$respBody"                    )
                 }
             }
         })
@@ -424,4 +564,6 @@ private class FirDecimator3D(
         }
         return floatArrayOf(sx, sy, sz)
     }
+
+
 }

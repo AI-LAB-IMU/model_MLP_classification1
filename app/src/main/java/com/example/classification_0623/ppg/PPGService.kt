@@ -27,6 +27,8 @@ import java.time.Instant
 import com.samsung.android.service.health.tracking.*
 import com.samsung.android.service.health.tracking.data.*
 import com.example.classification_0623.BatteryUtils
+import com.example.classification_0623.PpgTriggerManager
+import kotlinx.coroutines.CancellationException
 
 /**
  * 포그라운드 서비스: PPG(GREEN/IR/RED)만 수집/CSV 기록 + 12초 주기 서버 업로드
@@ -80,11 +82,22 @@ class PPGService : Service() {
     private var chunkCount: Int = 0
 
     // 첫 샘플 기준 앵커
+
+    @Volatile
     private var anchorEpochMs: Long = 0L
+    @Volatile
     private var anchorMonoMs: Long = 0L
     private var nextWindowIdx: Long = 1L
 
     private val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+
+    @Volatile
+    private var sessionActive = false
+
+    @Volatile
+    private var sessionGeneration = 0L
+
+    private val sessionLock = Any()
 
     override fun onCreate() {
         super.onCreate()
@@ -101,35 +114,134 @@ class PPGService : Service() {
         deviceId = buildDeviceId()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        subjectNumber = intent?.getStringExtra("subject_number") ?: ""
-        subjectName = intent?.getStringExtra("subject_name") ?: ""
 
-        fileStreamer.startSession(subjectNumber, subjectName)
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
 
-        batchBuffer.clear()
-        anchorEpochMs = 0L
-        anchorMonoMs = 0L
-        nextWindowIdx = 1L
-        chunkCount = 0
-        elapsedSeconds = 0
+        subjectNumber =
+            intent?.getStringExtra("subject_number") ?: "0"
+
+        subjectName =
+            intent?.getStringExtra("subject_name") ?: "unknown"
+
+        PpgTriggerManager.onStateChanged = { active ->
+
+            if (active) {
+                startPpgSession()
+            } else {
+                stopPpgSession()
+            }
+        }
+
+        if (PpgTriggerManager.isPpgActive()) {
+
+            startPpgSession()
+
+        } else {
+
+            updateNotification("IMU 위험 감지 대기")
+            sendUiUpdate()
+        }
+
+        return START_NOT_STICKY
+    }
+
+
+    private fun startPpgSession() {
+
+        if (sessionActive) return
+
+        if (!PpgTriggerManager.isPpgActive()) return
+
+        synchronized(sessionLock) {
+
+            sessionGeneration += 1
+
+            fileStreamer.startSession(
+                subjectNumber,
+                subjectName
+            )
+
+            batchBuffer.clear()
+
+            anchorEpochMs = 0L
+            anchorMonoMs = 0L
+            nextWindowIdx = 1L
+
+            chunkCount = 0
+            elapsedSeconds = 0
+
+            sessionActive = true
+        }
 
         startPpgTracking()
         startUploader()
         startUiTicker()
-        updateNotification("측정 및 업로드 시작")
-        return START_STICKY
+
+        updateNotification("위험 감지: PPG 5분 측정")
+
+        sendUiUpdate()
+
+        Log.i(TAG, "[PPG_SESSION_START]")
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
+
+    private fun stopPpgSession() {
+
+        synchronized(sessionLock) {
+
+            if (!sessionActive) return
+
+            sessionActive = false
+            sessionGeneration += 1
+        }
+
         stopUiTicker()
+
         stopUploader()
+
+        uploaderApnea.cancelPendingUploads()
+
         stopPpgTracking()
 
-        fileStreamer.endSession()
-        scope.cancel()
+        synchronized(sessionLock) {
+
+            fileStreamer.endSession()
+
+            batchBuffer.clear()
+
+            anchorEpochMs = 0L
+            anchorMonoMs = 0L
+            nextWindowIdx = 1L
+
+            chunkCount = 0
+            elapsedSeconds = 0
+        }
+
+        updateNotification("IMU 위험 감지 대기")
+
+        sendUiUpdate()
+
+        Log.i(TAG, "[PPG_SESSION_STOP]")
     }
+
+
+    override fun onDestroy() {
+
+        PpgTriggerManager.onStateChanged = null
+
+        PpgTriggerManager.stopMonitoring()
+
+        stopPpgSession()
+
+        scope.cancel()
+
+        super.onDestroy()
+    }
+
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -145,128 +257,234 @@ class PPGService : Service() {
         uiHandler.removeCallbacks(uiTick)
     }
 
+
     private val uiTick = object : Runnable {
+
         override fun run() {
-            if (!uiTicking) return
 
-            val newElapsed =
-                if (anchorMonoMs == 0L) 0
-                else ((SystemClock.elapsedRealtime() - anchorMonoMs) / 1000L).toInt()
+            if (!uiTicking || !sessionActive) return
 
-            if (newElapsed != elapsedSeconds) {
-                elapsedSeconds = newElapsed
-                sendUiUpdate()
-                updateNotification("측정 중 · chunk=${chunkCount} · ${elapsedSeconds}s")
+            if (!PpgTriggerManager.isPpgActive()) {
+
+                stopPpgSession()
+
+                return
             }
+
+            elapsedSeconds =
+                if (anchorMonoMs == 0L) {
+                    0
+                } else {
+                    (
+                            (SystemClock.elapsedRealtime() -
+                                    anchorMonoMs) / 1000L
+                            ).toInt()
+                }
+
+            val remaining =
+                PpgTriggerManager.remainingSeconds()
+
+            sendUiUpdate()
+
+            updateNotification(
+                "PPG 측정중 · ${remaining}s 남음"
+            )
 
             uiHandler.postDelayed(this, 1_000L)
         }
     }
 
+
+
     private fun sendUiUpdate() {
+
         val i = Intent(ACTION_PPG_UPDATE).apply {
-            putExtra(EXTRA_ELAPSED_SECS, elapsedSeconds)
-            putExtra(EXTRA_CHUNK_COUNT, chunkCount)
+
+            setPackage(packageName)
+
+            putExtra(
+                EXTRA_ELAPSED_SECS,
+                elapsedSeconds
+            )
+
+            putExtra(
+                EXTRA_CHUNK_COUNT,
+                chunkCount
+            )
+
+            putExtra(
+                "ppg_active",
+                sessionActive
+            )
+
+            putExtra(
+                "remaining_seconds",
+                PpgTriggerManager.remainingSeconds()
+            )
         }
+
         sendBroadcast(i)
     }
 
+
     // ------------------- 업로더 -------------------
+
     private fun startUploader() {
+
         uploadJob?.cancel()
 
+        val generation = sessionGeneration
+
         uploadJob = scope.launch(Dispatchers.IO) {
-            // 첫 GREEN 샘플 기준 앵커가 잡힐 때까지 대기
-            while (isActive && anchorEpochMs == 0L) {
+
+            while (
+                isActive &&
+                sessionActive &&
+                generation == sessionGeneration &&
+                PpgTriggerManager.isPpgActive() &&
+                anchorEpochMs == 0L
+            ) {
                 delay(10)
             }
 
-            while (isActive) {
-                val windowStart = anchorEpochMs + (nextWindowIdx - 1) * WINDOW_MS
-                val windowEnd = anchorEpochMs + nextWindowIdx * WINDOW_MS
+            while (
+                isActive &&
+                sessionActive &&
+                generation == sessionGeneration &&
+                PpgTriggerManager.isPpgActive()
+            ) {
 
-                val deadlineMono = anchorMonoMs + nextWindowIdx * WINDOW_MS + LAG_MS
-                val nowMono = SystemClock.elapsedRealtime()
+                val windowStart =
+                    anchorEpochMs +
+                            (nextWindowIdx - 1) * WINDOW_MS
+
+                val windowEnd =
+                    anchorEpochMs +
+                            nextWindowIdx * WINDOW_MS
+
+                val deadlineMono =
+                    anchorMonoMs +
+                            nextWindowIdx * WINDOW_MS + LAG_MS
+
+                val nowMono =
+                    SystemClock.elapsedRealtime()
 
                 if (deadlineMono > nowMono) {
                     delay(deadlineMono - nowMono)
                 }
 
-                val snap = batchBuffer.snapshotRange(windowStart, windowEnd)
+                if (
+                    !isActive ||
+                    !sessionActive ||
+                    generation != sessionGeneration ||
+                    !PpgTriggerManager.isPpgActive()
+                ) {
+                    break
+                }
+
+                val snap = synchronized(sessionLock) {
+
+                    if (
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) {
+                        null
+                    } else {
+                        batchBuffer.snapshotRange(
+                            windowStart,
+                            windowEnd
+                        ).also {
+                            nextWindowIdx += 1
+                        }
+                    }
+
+                } ?: break
+
                 val g = snap.greenValues
                 val i = snap.irValues
                 val r = snap.redValues
 
-                nextWindowIdx += 1
-
-                // 서버가 ppg_green 필수라서 GREEN 없으면 보내지 않음
                 if (g.isEmpty()) {
-                    Log.w(
-                        TAG,
-                        "[PPG_SKIP] GREEN empty " +
-                                "g=${g.size} ir=${i.size} red=${r.size} " +
-                                "windowStart=${Instant.ofEpochMilli(windowStart)} " +
-                                "windowEnd=${Instant.ofEpochMilli(windowEnd)}"
-                    )
+
+                    Log.w(TAG, "[PPG_SKIP] GREEN empty")
+
                     continue
                 }
 
+                val isoTs =
+                    Instant.ofEpochMilli(
+                        snap.windowStartMs
+                    ).toString()
 
-                val isoTs = Instant.ofEpochMilli(snap.windowStartMs).toString()
-
-                val batteryLevel = BatteryUtils.getBatteryLevel(
-                    this@PPGService
-                )
+                val batteryLevel =
+                    BatteryUtils.getBatteryLevel(
+                        this@PPGService
+                    )
 
                 val payload = HttpUploader.Payload(
+
                     device_id = deviceId,
                     timestamp = isoTs,
+
                     ppg_green = g,
                     ppg_ir = i,
                     ppg_red = r,
+
                     battery_level = batteryLevel
                 )
 
-
-                chunkCount += 1
-                sendUiUpdate()
-
                 try {
-                    val beforeUploadMs = System.currentTimeMillis()
 
-                    Log.i(
-                        TAG,
-                        "[PPG_SUMMARY] chunk=$chunkCount " +
-                                "delayEnd=${beforeUploadMs - windowEnd}ms " +
-                                "g=${g.size} ir=${i.size} red=${r.size} " +
-                                "windowStart=${Instant.ofEpochMilli(windowStart)}"
-                    )
+                    if (
+                        !isActive ||
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) {
+                        break
+                    }
 
                     uploaderApnea.upload(payload)
 
-                    val afterUploadMs = System.currentTimeMillis()
+                    synchronized(sessionLock) {
+                        if (
+                            sessionActive &&
+                            generation == sessionGeneration
+                        ) {
+                            chunkCount += 1
+                        }
+                    }
+
+                    sendUiUpdate()
 
                     Log.i(
                         TAG,
-                        "업로드 성공: $isoTs " +
-                                "(g=${g.size}, i=${i.size}, r=${r.size}) " +
-                                "· chunk=${chunkCount} · battery=$batteryLevel%"
+                        "[PPG_UPLOAD_SUCCESS] " +
+                                "chunk=$chunkCount " +
+                                "green=${g.size} " +
+                                "ir=${i.size} " +
+                                "red=${r.size} " +
+                                "battery=$batteryLevel% " +
+                                "remaining=${PpgTriggerManager.remainingSeconds()}s"
                     )
 
+                } catch (e: CancellationException) {
+
+                    throw e
+
                 } catch (e: Exception) {
-                    val errorMs = System.currentTimeMillis()
 
                     Log.e(
                         TAG,
-                        "[PPG_UPLOAD_ERROR] chunk=$chunkCount " +
-                                "delayEnd=${errorMs - windowEnd}ms " +
-                                "g=${g.size} ir=${i.size} red=${r.size}",
+                        "[PPG_UPLOAD_ERROR]",
                         e
                     )
                 }
             }
         }
     }
+
 
     private fun stopUploader() {
         uploadJob?.cancel()
@@ -276,9 +494,21 @@ class PPGService : Service() {
     // ------------------- PPG 수집 -------------------
 
     private fun startPpgTracking() {
-        healthTrackingService = HealthTrackingService(object : ConnectionListener {
-            override fun onConnectionSuccess() {
-                Log.d(TAG, "Connected to HealthTrackingService")
+
+        val generation = sessionGeneration
+
+        healthTrackingService = HealthTrackingService(
+            object : ConnectionListener {
+
+                override fun onConnectionSuccess() {
+
+                    if (
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) {
+                        return
+                    }
 
                 greenTracker = healthTrackingService?.getHealthTracker(HealthTrackerType.PPG_GREEN)
                 greenTracker?.setEventListener(ppgGreenListener)
@@ -312,22 +542,43 @@ class PPGService : Service() {
         healthTrackingService?.connectService()
     }
 
+
     private fun stopPpgTracking() {
-        greenTracker?.unsetEventListener()
-        irTracker?.unsetEventListener()
-        redTracker?.unsetEventListener()
-        healthTrackingService?.disconnectService()
+
+        runCatching {
+            greenTracker?.unsetEventListener()
+        }
+
+        runCatching {
+            irTracker?.unsetEventListener()
+        }
+
+        runCatching {
+            redTracker?.unsetEventListener()
+        }
+
+        runCatching {
+            healthTrackingService?.disconnectService()
+        }
+
+        greenTracker = null
+        irTracker = null
+        redTracker = null
+
+        healthTrackingService = null
+
+        Log.i(TAG, "[PPG_SENSOR_OFF]")
     }
+
 
     private fun onFirstSampleArrived(tsEpochMs: Long) {
         if (anchorEpochMs == 0L) {
             val nowEpochMs = System.currentTimeMillis()
             val nowMonoMs = SystemClock.elapsedRealtime()
 
-            anchorEpochMs = tsEpochMs
-
-            // HealthTracker가 batch로 늦게 주는 샘플의 실제 시점에 맞춰 mono 기준 보정
             anchorMonoMs = nowMonoMs - (nowEpochMs - tsEpochMs)
+
+            anchorEpochMs = tsEpochMs
 
             Log.i(
                 TAG,
@@ -341,83 +592,155 @@ class PPGService : Service() {
 
     // ------------------- 리스너 구현 -------------------
 
-    private val ppgGreenListener = object : HealthTracker.TrackerEventListener {
-        override fun onDataReceived(dataPoints: List<DataPoint>) {
-            if (dataPoints.isEmpty()) return
 
-            val batch = ArrayList<Pair<Long, Float>>(dataPoints.size)
+    private val ppgGreenListener =
+        object : HealthTracker.TrackerEventListener {
 
-            for (dp in dataPoints) {
-                val v = dp.getValue(ValueKey.PpgGreenSet.PPG_GREEN).toFloat()
-                val tsMs = toMs(dp.timestamp)
-                batch.add(tsMs to v)
+            override fun onDataReceived(
+                dataPoints: List<DataPoint>
+            ) {
+
+                val generation = sessionGeneration
+
+                if (
+                    !sessionActive ||
+                    !PpgTriggerManager.isPpgActive() ||
+                    dataPoints.isEmpty()
+                ) return
+
+                val batch =
+                    ArrayList<Pair<Long, Float>>(dataPoints.size)
+
+                for (dp in dataPoints) {
+
+                    val v = dp.getValue(
+                        ValueKey.PpgGreenSet.PPG_GREEN
+                    ).toFloat()
+
+                    batch.add(toMs(dp.timestamp) to v)
+                }
+
+                synchronized(sessionLock) {
+
+                    if (
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) return
+
+                    for ((ts, v) in batch) {
+
+                        fileStreamer.appendGreen(ts, v)
+                        batchBuffer.addGreen(ts, v)
+                    }
+
+                    onFirstSampleArrived(batch.first().first)
+                }
             }
 
-            // 먼저 GREEN 데이터를 버퍼에 넣고, 그 다음 앵커를 열어줌
-            for ((ts, v) in batch) {
-                fileStreamer.appendGreen(ts, v)
-                batchBuffer.addGreen(ts, v)
-            }
+            override fun onFlushCompleted() {}
 
-            onFirstSampleArrived(batch.first().first)
-        }
-
-        override fun onFlushCompleted() {}
-
-        override fun onError(error: HealthTracker.TrackerError?) {
-            Log.e(TAG, "GREEN Tracker Error: $error")
-        }
-    }
-
-    private val ppgIrListener = object : HealthTracker.TrackerEventListener {
-        override fun onDataReceived(dataPoints: List<DataPoint>) {
-            if (dataPoints.isEmpty()) return
-
-            val batch = ArrayList<Pair<Long, Float>>(dataPoints.size)
-
-            for (dp in dataPoints) {
-                val v = dp.getValue(ValueKey.PpgIrSet.PPG_IR).toFloat()
-                val tsMs = toMs(dp.timestamp)
-                batch.add(tsMs to v)
-            }
-
-            for ((ts, v) in batch) {
-                fileStreamer.appendIr(ts, v)
-                batchBuffer.addIr(ts, v)
-            }
-        }
-
-        override fun onFlushCompleted() {}
-
-        override fun onError(error: HealthTracker.TrackerError?) {
-            Log.e(TAG, "IR Tracker Error: $error")
-        }
-    }
-
-    private val ppgRedListener = object : HealthTracker.TrackerEventListener {
-        override fun onDataReceived(dataPoints: List<DataPoint>) {
-            if (dataPoints.isEmpty()) return
-
-            val batch = ArrayList<Pair<Long, Float>>(dataPoints.size)
-
-            for (dp in dataPoints) {
-                val v = dp.getValue(ValueKey.PpgRedSet.PPG_RED).toFloat()
-                val tsMs = toMs(dp.timestamp)
-                batch.add(tsMs to v)
-            }
-
-            for ((ts, v) in batch) {
-                fileStreamer.appendRed(ts, v)
-                batchBuffer.addRed(ts, v)
+            override fun onError(
+                error: HealthTracker.TrackerError?
+            ) {
+                Log.e(TAG, "GREEN Tracker Error: $error")
             }
         }
 
-        override fun onFlushCompleted() {}
 
-        override fun onError(error: HealthTracker.TrackerError?) {
-            Log.e(TAG, "RED Tracker Error: $error")
+    private val ppgIrListener =
+        object : HealthTracker.TrackerEventListener {
+
+            override fun onDataReceived(
+                dataPoints: List<DataPoint>
+            ) {
+
+                val generation = sessionGeneration
+
+                if (
+                    !sessionActive ||
+                    !PpgTriggerManager.isPpgActive() ||
+                    dataPoints.isEmpty()
+                ) return
+
+                synchronized(sessionLock) {
+
+                    if (
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) return
+
+                    for (dp in dataPoints) {
+
+                        val v = dp.getValue(
+                            ValueKey.PpgIrSet.PPG_IR
+                        ).toFloat()
+
+                        val ts = toMs(dp.timestamp)
+
+                        fileStreamer.appendIr(ts, v)
+                        batchBuffer.addIr(ts, v)
+                    }
+                }
+            }
+
+            override fun onFlushCompleted() {}
+
+            override fun onError(
+                error: HealthTracker.TrackerError?
+            ) {
+                Log.e(TAG, "IR Tracker Error: $error")
+            }
         }
-    }
+
+
+    private val ppgRedListener =
+        object : HealthTracker.TrackerEventListener {
+
+            override fun onDataReceived(
+                dataPoints: List<DataPoint>
+            ) {
+
+                val generation = sessionGeneration
+
+                if (
+                    !sessionActive ||
+                    !PpgTriggerManager.isPpgActive() ||
+                    dataPoints.isEmpty()
+                ) return
+
+                synchronized(sessionLock) {
+
+                    if (
+                        !sessionActive ||
+                        generation != sessionGeneration ||
+                        !PpgTriggerManager.isPpgActive()
+                    ) return
+
+                    for (dp in dataPoints) {
+
+                        val v = dp.getValue(
+                            ValueKey.PpgRedSet.PPG_RED
+                        ).toFloat()
+
+                        val ts = toMs(dp.timestamp)
+
+                        fileStreamer.appendRed(ts, v)
+                        batchBuffer.addRed(ts, v)
+                    }
+                }
+            }
+
+            override fun onFlushCompleted() {}
+
+            override fun onError(
+                error: HealthTracker.TrackerError?
+            ) {
+                Log.e(TAG, "RED Tracker Error: $error")
+            }
+        }
+
 
     // ------------------- 유틸 -------------------
 
