@@ -106,6 +106,7 @@ class SensorForegroundService : Service(), SensorEventListener {
     // CSV 로그
     private lateinit var rawLogFile:   File
     private lateinit var rawLogWriter: BufferedWriter
+    private var batteryCsvLogger: BatteryCsvLogger? = null
 
     // device_id 유틸
     private fun normalizedModel(): String {
@@ -218,10 +219,16 @@ class SensorForegroundService : Service(), SensorEventListener {
             geoStarted = true
             Log.i(TAG, "GeoReporter started")
         }
+        if (batteryCsvLogger == null) {
+            batteryCsvLogger = BatteryCsvLogger(applicationContext)
+            batteryCsvLogger?.start()
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        batteryCsvLogger?.stop()
+        batteryCsvLogger = null
         super.onDestroy()
 
         runCatching { geoReporter?.stop() }
