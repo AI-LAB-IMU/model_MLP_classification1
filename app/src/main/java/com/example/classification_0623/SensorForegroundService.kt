@@ -51,6 +51,8 @@ class SensorForegroundService : Service(), SensorEventListener {
 
     private var imuCalculator: ImuCalculator? = null
 
+    private var batteryCsvLogger: BatteryCsvLogger? = null
+
     private val imuExecutor =
         Executors.newSingleThreadExecutor()
 
@@ -342,10 +344,24 @@ class SensorForegroundService : Service(), SensorEventListener {
             geoStarted = true
             Log.i(TAG, "GeoReporter started")
         }
+        // ==================== 배터리 CSV 기록 시작 ====================
+
+        if (batteryCsvLogger == null) {
+
+            batteryCsvLogger = BatteryCsvLogger(
+                applicationContext
+            )
+
+            batteryCsvLogger?.start()
+        }
+
         return START_STICKY
     }
 
     override fun onDestroy() {
+        // 배터리 CSV 기록 종료
+        batteryCsvLogger?.stop()
+        batteryCsvLogger = null
         super.onDestroy()
 
         runCatching { geoReporter?.stop() }
