@@ -282,7 +282,7 @@ class SensorForegroundService : Service(), SensorEventListener {
             val startTs = timestampBuffer.first()               // 윈도우 첫 샘플 시각
             val endTs   = timestampBuffer[windowSize - 1]       // 윈도우 마지막 샘플 시각
 
-            sendWindowToServer(windowSamples, startTs, endTs)
+            // sendWindowToServer(windowSamples, startTs, endTs)
 
             // 150샘플만 제거
             // 150 samples @ 25Hz = 6초
